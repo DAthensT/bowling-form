@@ -1,4 +1,5 @@
 // Google Gemini API (無料枠あり) へのストリーミング呼び出し。ブラウザから直接呼ぶ。
+import { resultLabel } from './result.js';
 const VIEW_NOTE = {
   side: '撮影位置: 真横(側面)。前傾・膝の曲がり・肘の伸び・スイングの高さが評価しやすい。',
   rear: '撮影位置: 真後ろ(レーン方向)。肩の傾き・腕の通り道(肩の真後ろ/真下を通っているか)・助走のまっすぐさが評価しやすい。前傾や膝の曲がりは後方からは正確に見えないので、無理に評価しない。'
@@ -27,7 +28,7 @@ function focusNote(focus) {
   return NL + lines.join(NL);
 }
 
-export const systemPrompt = (view, presetName = '', hasComparison = false, focus = null) => `あなたは経験豊富なボウリングコーチです。スマートフォンで撮影した1投球について、2D姿勢推定から得た数値と、主要局面(動き出し・バックスイング頂点・リリース・フォロースルー)の画像が渡されます。
+export const systemPrompt = (view, presetName = '', hasComparison = false, focus = null, resultLabelText = '') => `あなたは経験豊富なボウリングコーチです。スマートフォンで撮影した1投球について、2D姿勢推定から得た数値と、主要局面(動き出し・バックスイング頂点・リリース・フォロースルー)の画像が渡されます。
 ${VIEW_NOTE[view] || VIEW_NOTE.side}${presetName ? `
 比較対象のお手本: ${presetName}。計測値に target(お手本の平均)があるものは、お手本との差を具体的に踏まえて助言する。お手本と同じ動きを目指すが、体格差があることにも配慮する。` : ''}${hasComparison ? `
 計測値JSONの comparison は、直近の投球(同じ撮影位置・利き手)との比較。verdict は better(改善)/worse(悪化)/same、trend は improving/declining。改善した点は具体的に褒め、悪化した点は考えられる原因と直し方を述べる。1投ごとのばらつきもあるので、same や小さな変化は無理に評価しない。` : ''}${focusNote(focus)}
@@ -39,15 +40,16 @@ ${VIEW_NOTE[view] || VIEW_NOTE.side}${presetName ? `
 注意:
 - 数値は2D推定で、撮影角度やカメラ位置による誤差がある。画像と数値が食い違うときは画像を優先し、断定しすぎない。
 - 専門用語は噛み砕く。Markdownの見出し記法(#)は使わない。
-- 投球の結果(ピンの倒れ方)は分からないので、結果には触れない。`;
+${resultLabelText ? `- 投球の結果は「${resultLabelText}」と記録されている。結果とフォームの関係に触れてよいが、1投の結果はレーンやピンの当たり方でも変わるので、結果だけからフォームの良し悪しを断定しない。` : '- 投球の結果(ピンの倒れ方)は分からないので、結果には触れない。'}`;
 
-export function metricsText(report, hand, comparison = null, focus = null) {
+export function metricsText(report, hand, comparison = null, focus = null, resultLabelText = '') {
   const obj = {
     viewpoint: report.view === 'rear' ? '後方' : '側面',
     handedness: hand === 'right' ? '右投げ' : '左投げ',
     referencePreset: report.presetName || null,
     metrics: report.metrics.map(m => ({ name: m.title, value: m.display, status: m.status, ...(m.target ? { target: m.target } : {}) })),
     ruleBasedSummary: report.summary,
+    ...(resultLabelText ? { result: resultLabelText } : {}),
     ...(focus && focus.items && focus.items.length ? {
       focus: focus.items.map(i => ({
         name: i.label, status: i.status, ...(i.unavailable ? { unavailable: i.unavailable } : {}),
@@ -67,16 +69,16 @@ export function metricsText(report, hand, comparison = null, focus = null) {
 }
 
 /** keyframes: [{label, data(JPEG の base64 本体)}]。onText には差分テキストが渡る。 */
-export async function streamAnalysis({ apiKey, model, keyframes, report, hand, comparison = null, focus = null, onText }) {
+export async function streamAnalysis({ apiKey, model, keyframes, report, hand, comparison = null, focus = null, result = null, onText }) {
   const parts = [];
   keyframes.forEach((k, i) => {
     parts.push({ text: `画像${i + 1}: ${k.label}` });
     parts.push({ inlineData: { mimeType: 'image/jpeg', data: k.data } });
   });
-  parts.push({ text: metricsText(report, hand, comparison, focus) });
+  parts.push({ text: metricsText(report, hand, comparison, focus, resultLabel(result)) });
 
   const body = (withThinkingOff) => JSON.stringify({
-    systemInstruction: { parts: [{ text: systemPrompt(report.view, report.presetName, !!(comparison && comparison.n), focus) }] },
+    systemInstruction: { parts: [{ text: systemPrompt(report.view, report.presetName, !!(comparison && comparison.n), focus, resultLabel(result)) }] },
     contents: [{ role: 'user', parts }],
     generationConfig: {
       maxOutputTokens: 1500,
