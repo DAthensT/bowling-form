@@ -9,6 +9,7 @@ import { putThrow, removeThrow, getThrow, allThrows, allPresets, getPreset, sett
 import { initPresetsTab } from './presets-ui.js';
 import { PresenceFilter } from './presence.js';
 import { compare, selectHistory } from './trend.js';
+import { normalizeResult, resultLabel, resultBadge, largestResultGroup, compareByResult } from './result.js';
 import { EDITION } from './edition.js';
 import { createShorts } from './shorts.js';
 import { initUi } from './ui.js';
@@ -610,7 +611,7 @@ async function runAI(record) {
   try {
     await streamAnalysis({
       apiKey, model, keyframes: record.keyframes, report: record.report, hand: record.hand, comparison: record.comparison,
-      focus: { items: record.focusItems || [], text: settings.get('focusText', '') },
+      focus: { items: record.focusItems || [], text: settings.get('focusText', '') }, result: resultOf(record.id),
       onText: (text) => {
         record.aiStatus = 'streaming';
         record.aiText += text;
@@ -681,8 +682,9 @@ function renderLast() {
   const r = lastRecord;
   if (!r) return;
   $('last').className = '';
-  $('last').innerHTML = summaryHtml(r) + comparisonHtml(r.comparison) +
+  $('last').innerHTML = summaryHtml(r) + resultPickerHtml(r) + comparisonHtml(r.comparison) +
     (r.aiStatus !== 'none' ? `<p class="muted">✨ ${AI_LABEL[r.aiStatus]}</p><p class="pre">${esc(r.aiText)}</p>` : '');
+  bindResultPicker($('last'), r);
 }
 
 function refreshViews(record) {
@@ -746,7 +748,10 @@ const timeLabel = (d) => new Date(d).toLocaleTimeString('ja-JP', { hour: '2-digi
 // 記録に書くと、いいねのたびに動画ごと記録を書き直すことになり、iPhone の Safari では、再生中の動画が壊れる(再生されなくなる)ことがある。
 const likes = () => settings.get('likes', {}) || {};
 const isLiked = (id) => likes()[id] === true;
-const withLike = (r) => { if (r) r.liked = isLiked(r.id); return r; };
+// 投球結果も同じ理由で記録には書かず、localStorage に { id: { pins, spare } } で持つ(js/result.js)
+const results = () => settings.get('results', {}) || {};
+const resultOf = (id) => normalizeResult(results()[id]);
+const withLike = (r) => { if (r) { r.liked = isLiked(r.id); r.result = resultOf(r.id); } return r; };
 const getThrowL = async (id) => withLike(await getThrow(id));
 const allThrowsL = async () => (await allThrows()).map(withLike);
 /** 以前の版で記録に書いた、いいねを引き継ぐ(1回だけ。記録は書き直さない) */
@@ -758,6 +763,61 @@ async function migrateLikes() {
   settings.set('likesMoved', true);
 }
 
+/** 投球結果(倒したピン数)の入力。直近の投球と履歴の詳細で使う */
+function resultPickerHtml(r) {
+  const cur = normalizeResult(r.result);
+  const pins = Array.from({ length: 11 }, (_, n) =>
+    `<button type="button" class="result-pin${cur && cur.pins === n ? ' on' : ''}" data-pins="${n}" aria-pressed="${!!cur && cur.pins === n}">${n === 10 ? 'X' : n}</button>`).join('');
+  const spareOff = !cur || cur.pins === 10;
+  return `<div class="result-picker"><p class="muted">投球結果(倒したピン)${cur ? `: <b>${esc(resultLabel(cur))}</b>` : ''}</p>` +
+    `<div class="result-pins" role="group" aria-label="倒したピン数">${pins}</div>` +
+    `<div class="result-acts"><button type="button" class="result-spare${cur && cur.spare ? ' on' : ''}" data-spare aria-pressed="${!!cur && cur.spare}" ${spareOff ? 'disabled' : ''}>スペア</button>` +
+    (cur ? '<button type="button" class="link" data-clear>消す</button>' : '') + '</div></div>';
+}
+function bindResultPicker(root, record) {
+  const box = root && root.querySelector('.result-picker');
+  if (!box) return;
+  box.addEventListener('click', (e) => {
+    const pinBtn = e.target.closest('[data-pins]');
+    const cur = normalizeResult(record.result);
+    if (pinBtn) setResult(record, { pins: Number(pinBtn.dataset.pins), spare: cur ? cur.spare : false });
+    else if (e.target.closest('[data-spare]') && cur) setResult(record, { pins: cur.pins, spare: !cur.spare });
+    else if (e.target.closest('[data-clear]')) setResult(record, null);
+  });
+}
+/** 結果の保存。投球の記録(動画)には触れない(likes と同じ理由) */
+function setResult(record, input) {
+  const map = results();
+  const r = normalizeResult(input);
+  if (r) map[record.id] = r; else delete map[record.id];
+  settings.set('results', map);
+  record.result = r;
+  if (lastRecord && lastRecord.id === record.id) { lastRecord.result = r; renderLast(); }
+  if (openRecord && openRecord.id === record.id) { openRecord.result = r; renderDetailResult(); }
+}
+/** 履歴の上に出す「結果とフォーム」のまとめ。同じ条件の組で、良い結果とそれ以外を比べる */
+function renderResultSummary(throws) {
+  const box = $('resultSummary');
+  const group = largestResultGroup(throws);
+  const c = compareByResult(group);
+  if (!c.n) { box.innerHTML = ''; return; }
+  if (!c.items.length) {
+    box.innerHTML = `<section class="card"><h3 class="card-title">結果とフォーム</h3>` +
+      `<p class="muted">結果を記録した投球が、良い結果(ストライク・スペア・9本以上)とそれ以外で各3投以上たまると、フォームの違いをここに出します(いま良い結果 ${c.goodN}投 / それ以外 ${c.otherN}投)。</p></section>`;
+    return;
+  }
+  const rows = c.items.slice(0, 3).map((i) =>
+    `<div class="row"><span>${esc(i.title)}</span><b>${esc(i.goodDisplay)}</b><small>良い結果の平均</small><small>それ以外 ${esc(i.otherDisplay)}(${esc(i.diffDisplay)})</small></div>`).join('');
+  box.innerHTML = `<section class="card"><h3 class="card-title">結果とフォーム</h3>` +
+    `<p class="muted">良い結果 ${c.goodN}投とそれ以外 ${c.otherN}投(同じ撮影位置・利き手・測定方式)で、差が大きい指標です。件数が少ないうちは目安として見てください。</p>${rows}</section>`;
+}
+function renderDetailResult() {
+  const r = openRecord;
+  if (!r || r.missed) return;
+  $('detailResult').innerHTML = resultPickerHtml(r);
+  bindResultPicker($('detailResult'), r);
+}
+
 async function renderHistory() {
   const list = $('historyList');
   await migrateLikes();
@@ -767,6 +827,9 @@ async function renderHistory() {
   const alive0 = new Set(all.map((r) => r.id));
   const lk = likes();
   if (Object.keys(lk).some((id) => !alive0.has(id))) settings.set('likes', Object.fromEntries(Object.entries(lk).filter(([id]) => alive0.has(id))));   // 消した投球の分は捨てる
+  const rs = results();
+  if (Object.keys(rs).some((id) => !alive0.has(id))) settings.set('results', Object.fromEntries(Object.entries(rs).filter(([id]) => alive0.has(id))));
+  renderResultSummary(throws);
   const nLiked = throws.filter((r) => r.liked).length;
   const missedOnly = settings.get('missedOnly', false) === true && missed.length > 0;
   const likedOnly = !missedOnly && settings.get('likedOnly', false) === true;
@@ -793,7 +856,8 @@ async function renderHistory() {
       `<img alt="" ${th ? `src="${th}"` : ''}>` +
       `<span class="cell-time">${esc(timeLabel(r.date))}</span>` +
       (r.missed ? '<span class="cell-miss">未認識</span></div>'
-        : `<button class="cell-like${r.liked ? ' on' : ''}" aria-label="いいね" aria-pressed="${!!r.liked}">${r.liked ? '♥' : '♡'}</button></div>`);
+        : (resultBadge(r.result) ? `<span class="cell-result">${esc(resultBadge(r.result))}</span>` : '') +
+          `<button class="cell-like${r.liked ? ' on' : ''}" aria-label="いいね" aria-pressed="${!!r.liked}">${r.liked ? '♥' : '♡'}</button></div>`);
   }
   list.innerHTML = html;
   fillThumbs(items);
@@ -911,6 +975,7 @@ function renderMissedDetail(r) {
 }
 
 function renderThrowDetail(r) {
+  renderDetailResult();
   $('detailMetrics').innerHTML = r.report.metrics.map((m) =>
     metricRow(m) + (m.advice ? `<p class="advice">${esc(m.advice)}</p>` : '')).join('');
   $('detailSummary').innerHTML = summaryHtml(r);

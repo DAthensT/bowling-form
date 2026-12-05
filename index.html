@@ -133,6 +133,7 @@
           <label class="chip-toggle miss" id="missedChip" hidden><input type="checkbox" id="missedOnly"><span>未認識 <span id="missedCount"></span></span></label>
         </div>
       </header>
+      <div id="resultSummary"></div>
       <div id="historyList"></div>
     </section>
 
@@ -259,6 +260,10 @@
     <div class="detail-inner">
       <input type="checkbox" id="detailPose" checked hidden>
 
+      <section class="card throw-only">
+        <h3 class="card-title">投球結果</h3>
+        <div id="detailResult"></div>
+      </section>
       <section class="card">
         <h3 class="card-title">講評</h3>
         <div id="detailSummary"></div>

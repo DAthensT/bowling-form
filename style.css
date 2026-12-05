@@ -454,3 +454,18 @@ th { color: var(--muted); font-weight: 600; font-size: 12px; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
 }
+
+/* 投球結果の入力(倒したピン数)と、履歴マスの結果バッジ */
+.result-picker { margin: 10px 0 4px; }
+.result-picker > .muted { margin: 0 0 6px; font-size: 12.5px; }
+.result-pins { display: flex; flex-wrap: wrap; gap: 4px; }
+.result-pin { min-width: 34px; min-height: 38px; padding: 0 6px; border-radius: 10px; border: 1px solid var(--line-strong);
+  background: var(--surface-2); color: var(--fg-2); font-size: 14px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.result-pin.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+.result-acts { display: flex; align-items: center; gap: 10px; margin-top: 6px; }
+.result-spare { min-height: 34px; padding: 4px 16px; border-radius: 999px; border: 1px solid var(--line-strong);
+  background: var(--surface-2); color: var(--fg-2); font-size: 13.5px; font-weight: 700; }
+.result-spare.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+.result-spare:disabled { opacity: .4; }
+.cell-result { position: absolute; z-index: 2; top: 6px; left: 6px; min-width: 22px; padding: 2px 6px; border-radius: 999px;
+  background: rgba(0, 0, 0, .55); color: #fff; font-size: 11px; font-weight: 800; text-align: center; }
