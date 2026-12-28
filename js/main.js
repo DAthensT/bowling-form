@@ -1,14 +1,15 @@
-import { createPoseDetector, BONES } from './pose.js';
+import { createPoseDetector, loadPoseLib, BONES } from './pose.js';
 import { ThrowDetector } from './detector.js';
 import { NearMissWatch, missDiag, overflowMissed } from './missed.js';
 import { ThrowRecorder } from './recorder.js';
 import { analyze, instant, summarize, measurementMethod } from './analyzer.js';
 import { FOCUS_OPTIONS, DEFAULT_FOCUS, focusItems, focusSummary, focusKeys } from './focus.js';
 import { streamAnalysis } from './gemini.js';
-import { putThrow, removeThrow, getThrow, allThrows, allPresets, getPreset, settings } from './store.js';
+import { putThrow, removeThrow, getThrow, allThrows, listThrows, getThumb, putThumbs, allPresets, getPreset, settings } from './store.js';
+import { RANGES, dayKey, filterByDate, dayCounts, neighborDays } from './history-filter.js';
 import { initPresetsTab } from './presets-ui.js';
 import { PresenceFilter } from './presence.js';
-import { compare, selectHistory } from './trend.js';
+import { compare, selectHistory, TREND_MAX } from './trend.js';
 import { EDITION } from './edition.js';
 import { createShorts } from './shorts.js';
 import { initUi } from './ui.js';
@@ -136,7 +137,7 @@ async function loadActivePreset() {
 document.querySelectorAll('nav button').forEach((b) => b.addEventListener('click', () => {
   document.querySelectorAll('nav button').forEach((x) => x.classList.toggle('active', x === b));
   document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', t.id === 'tab-' + b.dataset.tab));
-  if (b.dataset.tab === 'history') renderHistory();
+  if (b.dataset.tab === 'history') { thumbFailed.clear(); renderHistory(); }   // 作れなかったサムネイルは、開き直したときにもう一度試す
   if (b.dataset.tab === 'presets') presetsTab.render();
   if (b.dataset.tab === 'live') layoutStage();
 }));
@@ -481,7 +482,9 @@ async function finishThrow(endAt) {
     }
 
     // 直近の投球(同じ撮影位置・利き手)との比較: 改善/悪化と推移の傾向
-    const past = selectHistory(await allThrows(), { view: report.view, hand: hand(), method: report.method });
+    // 記録は1件が大きいので、索引で相手を選び、比較に使う件数だけを読む
+    const near = (await listThrows()).filter((r) => r.valid && r.view === report.view && r.hand === hand() && r.method === report.method).slice(0, TREND_MAX);
+    const past = selectHistory((await Promise.all(near.map((r) => getThrow(r.id)))).filter(Boolean), { view: report.view, hand: hand(), method: report.method });
     const comparison = compare(report, past, report.presetSkipped ? null : activePreset);
 
     // 直したい点(重点項目): 選んだ項目を最優先で判定し、全体の講評からは重複を除く
@@ -570,7 +573,7 @@ async function saveMissed(rec, { kind, reason, from, to, endAt, report }) {
     aiText: '', aiStatus: 'none', aiModel: ''
   };
   await putThrow(record);
-  for (const id of overflowMissed(await allThrows())) await removeThrow(id);
+  for (const id of overflowMissed(await listThrows())) await removeThrow(id);
   if ($('tab-history').classList.contains('active')) renderHistory();
 }
 
@@ -693,9 +696,9 @@ function refreshViews(record) {
 const METHOD_LABEL = { '3d': '3D(体の向き基準)', '2d': '2D(画像上)', legacy: '2D(旧記録)' };
 
 // 履歴の一覧は、ショートと同じサムネイルの格子(3列)。各マスには、時刻といいねだけを出す。
-// サムネイルは、録画から切り出した小さな画像(リリースの瞬間)。端末の保存領域(localStorage)に覚えて、2回目からは作り直さない
+// サムネイルは、録画から切り出した小さな画像(リリースの瞬間)。端末(IndexedDB)に覚えて、2回目からは作り直さない
 const THUMB_W = 200;
-const thumbCache = () => settings.get('thumbs', {}) || {};
+const thumbs = new Map();   // 読み込み済みのサムネイル {id: dataURL}
 const thumbFailed = new Set();
 const once = (el, ev, ms = 5000) => new Promise((res, rej) => {
   const t = setTimeout(() => rej(new Error('timeout ' + ev)), ms);
@@ -721,22 +724,48 @@ async function makeThumb(r) {
     v.removeAttribute('src'); v.load(); URL.revokeObjectURL(url);
   }
 }
-let thumbRun = 0;
-async function fillThumbs(items) {
-  const run = ++thumbRun;                  // 一覧を描き直したら、前の作業は打ち切る
-  const cache = thumbCache();
-  let added = false;
-  for (const r of items) {
-    if (run !== thumbRun) break;
-    if (cache[r.id] || thumbFailed.has(r.id)) continue;
-    try {
-      const data = await makeThumb(r);
-      cache[r.id] = data; added = true;
-      const img = $('historyList').querySelector(`.cell[data-id="${r.id}"] img`);
-      if (img) img.src = data;
-    } catch (e) { thumbFailed.add(r.id); console.warn('thumbnail failed', r.id, e); }
+/** 以前の版で localStorage に置いたサムネイルを移す(1回だけ。localStorage は約5MBまでで、溢れると設定やいいねまで保存できなくなる) */
+async function migrateThumbs() {
+  const old = settings.get('thumbs', null);
+  if (!old) return;
+  try { await putThumbs(old); } catch (e) { console.warn('サムネイルを移せませんでした(作り直します)', e); }
+  settings.remove('thumbs');
+}
+async function loadThumb(id) {
+  if (!thumbs.has(id)) {
+    const data = await getThumb(id).catch(() => null);
+    if (data) thumbs.set(id, data);
   }
-  if (added) settings.set('thumbs', { ...thumbCache(), ...cache });
+  return thumbs.get(id) || '';
+}
+// サムネイルは、画面に近いマスの分だけを、1枚ずつ用意する
+const thumbQueue = new Set();
+let thumbBusy = false;
+const thumbWatch = new IntersectionObserver((entries) => {
+  for (const e of entries) thumbQueue[e.isIntersecting ? 'add' : 'delete'](e.target.dataset.id);
+  fillThumbs();
+}, { root: document.querySelector('main'), rootMargin: '400px 0px' });
+async function fillThumbs() {
+  if (thumbBusy) return;
+  thumbBusy = true;
+  while (thumbQueue.size) {
+    const id = thumbQueue.values().next().value;
+    thumbQueue.delete(id);
+    if (thumbFailed.has(id)) continue;
+    try {
+      let data = await loadThumb(id);
+      if (!data) {
+        const r = await getThrow(id);
+        if (!r) continue;
+        data = await makeThumb(r);
+        thumbs.set(id, data);
+        putThumbs({ [id]: data }).catch((e) => console.warn('サムネイルを保存できませんでした', e));
+      }
+      const cell = $('historyList').querySelector(`.cell[data-id="${id}"]`);
+      if (cell) { cell.querySelector('img').src = data; thumbWatch.unobserve(cell); }
+    } catch (e) { thumbFailed.add(id); console.warn('thumbnail failed', id, e); }
+  }
+  thumbBusy = false;
 }
 
 const dayLabel = (d) => new Date(d).toLocaleDateString('ja-JP', { year: 'numeric', month: 'numeric', day: 'numeric', weekday: 'short' });
@@ -748,25 +777,53 @@ const likes = () => settings.get('likes', {}) || {};
 const isLiked = (id) => likes()[id] === true;
 const withLike = (r) => { if (r) r.liked = isLiked(r.id); return r; };
 const getThrowL = async (id) => withLike(await getThrow(id));
-const allThrowsL = async () => (await allThrows()).map(withLike);
 /** 以前の版で記録に書いた、いいねを引き継ぐ(1回だけ。記録は書き直さない) */
 async function migrateLikes() {
   if (settings.get('likesMoved', false)) return;
   const map = likes();
-  for (const r of await allThrows()) if (r.liked) map[r.id] = true;
+  for (const r of await listThrows()) if (r.liked) map[r.id] = true;
   settings.set('likes', map);
   settings.set('likesMoved', true);
 }
 
+const PAGE = 60;            // 一度に並べるマスの数。続きは、下までスクロールしたときに足す
+let dateFilter = 'all';     // 日付の絞り込み。開き直したら「すべて」に戻す(新しい投球が隠れたままにならないように)
+let shownItems = [];        // 絞り込んだあとの全件
+let shownCount = 0;         // そのうち、並べた数
+let shownKey = '';
+let historyRun = 0;
+const moreWatch = new IntersectionObserver((es) => { if (es.some((e) => e.isIntersecting)) appendCells(PAGE); },
+  { root: document.querySelector('main'), rootMargin: '800px 0px' });
+
 async function renderHistory() {
+  const run = ++historyRun;   // 続けて呼ばれたら、最後の1回だけを描く
   const list = $('historyList');
-  await migrateLikes();
-  const all = await allThrowsL();
+  try {
+    if (!list.children.length) list.innerHTML = '<p class="muted list-note">読み込み中…</p>';
+    const progress = (i, n) => {
+      const note = list.querySelector('.list-note');
+      if (note && n > 5) note.textContent = `履歴を整理しています… ${i} / ${n}(初回だけ)`;
+    };
+    const all = await listThrows(progress);
+    await migrateLikes();
+    await migrateThumbs();
+    if (run === historyRun) drawHistory(all.map(withLike));
+  } catch (e) {
+    console.error(e);
+    if (run !== historyRun) return;
+    list.innerHTML = `<p class="list-note">履歴を読み込めませんでした。録画は消えていません。<br><span class="muted">${esc(e && e.message ? e.message : e)}</span><br><button class="small" id="historyRetry">もう一度読み込む</button></p>`;
+    $('historyRetry').addEventListener('click', () => { list.innerHTML = ''; renderHistory(); });
+  }
+}
+
+function drawHistory(all) {
+  const list = $('historyList');
   const throws = all.filter((r) => !r.missed), missed = all.filter((r) => r.missed);   // 未認識(調査用)は、ふだんの一覧に混ぜない
   local.onHistory(throws);
-  const alive0 = new Set(all.map((r) => r.id));
+  const alive = new Set(all.map((r) => r.id));
   const lk = likes();
-  if (Object.keys(lk).some((id) => !alive0.has(id))) settings.set('likes', Object.fromEntries(Object.entries(lk).filter(([id]) => alive0.has(id))));   // 消した投球の分は捨てる
+  if (Object.keys(lk).some((id) => !alive.has(id))) settings.set('likes', Object.fromEntries(Object.entries(lk).filter(([id]) => alive.has(id))));   // 消した投球の分は捨てる
+  for (const id of [...thumbs.keys()]) if (!alive.has(id)) thumbs.delete(id);
   const nLiked = throws.filter((r) => r.liked).length;
   const missedOnly = settings.get('missedOnly', false) === true && missed.length > 0;
   const likedOnly = !missedOnly && settings.get('likedOnly', false) === true;
@@ -775,29 +832,72 @@ async function renderHistory() {
   $('missedChip').hidden = !missed.length;
   $('likedCount').textContent = nLiked ? `(${nLiked}件)` : '';
   $('missedCount').textContent = missed.length ? `(${missed.length}件)` : '';
-  const items = missedOnly ? missed : likedOnly ? throws.filter((r) => r.liked) : throws;
-  historyIds = items.map((r) => r.id); // 連続再生は、ここに出ている順(絞り込み中は、いいねした投球だけ / 未認識だけ)
-  if (!items.length) { list.innerHTML = `<p class="muted grid-note">${throws.length ? 'いいねした投球はまだありません' : 'まだ投球がありません'}</p>`; return; }
-  const cache = thumbCache();
-  const alive = new Set(all.map((r) => r.id));
-  const stale = Object.keys(cache).filter((id) => !alive.has(id));
-  if (stale.length) { for (const id of stale) delete cache[id]; settings.set('thumbs', cache); } // 消した投球の分は捨てる
-  const perDay = new Map();
-  for (const r of items) perDay.set(dayLabel(r.date), (perDay.get(dayLabel(r.date)) || 0) + 1);
-  let html = '', day = '';
-  for (const r of items) {
-    const d = dayLabel(r.date);
-    if (d !== day) { day = d; html += `<h3 class="day-head">${esc(d)} <span class="muted">${perDay.get(d)}投</span></h3>`; }
-    const th = cache[r.id];
+  const base = missedOnly ? missed : likedOnly ? throws.filter((r) => r.liked) : throws;
+  if (!(dateFilter in RANGES) && !all.some((r) => dayKey(r.date) === dateFilter)) dateFilter = 'all';   // その日の投球を全部消したとき
+  drawDateBar(base, all.length > 0);
+  shownItems = filterByDate(base, dateFilter);
+  historyIds = shownItems.map((r) => r.id); // 連続再生は、ここに出ている順(絞り込み中は、絞り込んだ投球だけ)
+
+  const key = [dateFilter, likedOnly, missedOnly].join();
+  const want = key === shownKey ? Math.max(PAGE, shownCount) : PAGE;   // 同じ絞り込みの描き直しでは、並べた数(スクロール位置)を保つ
+  shownKey = key; shownCount = 0;
+  thumbWatch.disconnect(); moreWatch.disconnect(); thumbQueue.clear();
+  if (!shownItems.length) {
+    list.innerHTML = base.length ? '<p class="muted list-note">この期間の投球はありません</p>'
+      : `<p class="muted grid-note">${throws.length ? 'いいねした投球はまだありません' : 'まだ投球がありません'}</p>`;
+    return;
+  }
+  list.innerHTML = '<div class="more"></div>';
+  appendCells(want);
+}
+
+/** 続きのマスを足す */
+function appendCells(n) {
+  const more = $('historyList').querySelector('.more');
+  if (!more) return;
+  const from = shownCount, part = shownItems.slice(from, from + n);
+  const perDay = new Map(dayCounts(shownItems));
+  let day = from ? dayKey(shownItems[from - 1].date) : '', html = '';
+  for (const r of part) {
+    const d = dayKey(r.date);
+    if (d !== day) { day = d; html += `<h3 class="day-head">${esc(dayLabel(r.date))} <span class="muted">${perDay.get(d)}投</span></h3>`; }
+    const th = thumbs.get(r.id);
     html += `<div class="cell" data-id="${r.id}" role="button" tabindex="0">` +
       `<img alt="" ${th ? `src="${th}"` : ''}>` +
       `<span class="cell-time">${esc(timeLabel(r.date))}</span>` +
       (r.missed ? '<span class="cell-miss">未認識</span></div>'
         : `<button class="cell-like${r.liked ? ' on' : ''}" aria-label="いいね" aria-pressed="${!!r.liked}">${r.liked ? '♥' : '♡'}</button></div>`);
   }
-  list.innerHTML = html;
-  fillThumbs(items);
+  more.insertAdjacentHTML('beforebegin', html);
+  shownCount += part.length;
+  for (const c of [...$('historyList').querySelectorAll('.cell')].slice(from)) if (!thumbs.has(c.dataset.id)) thumbWatch.observe(c);
+  moreWatch.disconnect();
+  if (shownCount < shownItems.length) moreWatch.observe(more);   // 見張り直すと、まだ画面の近くにあれば、もう一度呼ばれる
+  else more.remove();
 }
+
+function drawDateBar(base, show) {
+  $('dateBar').hidden = !show;
+  const days = dayCounts(base);
+  const opt = (v, label, n) => `<option value="${v}">${esc(label)}(${n}投)</option>`;
+  const list = dateFilter in RANGES || days.some(([d]) => d === dateFilter) ? days
+    : [...days, [dateFilter, 0]].sort((a, b) => (a[0] < b[0] ? 1 : -1));   // 選んでいる日が、いいねの絞り込みで0件になっても、選択肢に残す
+  $('dateFilter').innerHTML = Object.entries(RANGES).map(([v, l]) => opt(v, l, filterByDate(base, v).length)).join('') +
+    `<optgroup label="日付">${list.map(([d, n]) => opt(d, dayLabel(d + 'T00:00'), n)).join('')}</optgroup>`;
+  $('dateFilter').value = dateFilter;
+  $('dateFilter').classList.toggle('on', dateFilter !== 'all');
+  const { older, newer } = neighborDays(days, dateFilter);
+  $('dayOlder').disabled = !older; $('dayOlder').dataset.day = older || '';
+  $('dayNewer').disabled = !newer; $('dayNewer').dataset.day = newer || '';
+}
+function setDateFilter(v) {
+  dateFilter = v;
+  document.querySelector('main').scrollTop = 0;
+  renderHistory();
+}
+$('dateFilter').addEventListener('change', () => setDateFilter($('dateFilter').value));
+for (const id of ['dayOlder', 'dayNewer']) $(id).addEventListener('click', () => { if ($(id).dataset.day) setDateFilter($(id).dataset.day); });
+
 $('historyList').addEventListener('click', async (e) => {
   const cell = e.target.closest('.cell');
   if (!cell) return;
@@ -983,7 +1083,11 @@ const shorts = createShorts({
   getPose: () => $('detailPose').checked,
   setPose: (on) => { $('detailPose').checked = on; },
   setLiked,
-  getPoster: (id) => thumbCache()[id] || '',
+  getPoster: (id) => {
+    const i = historyIds.indexOf(id);
+    for (const x of historyIds.slice(Math.max(0, i - 4), i + 5)) loadThumb(x);   // 前後の分を先に読んでおく
+    return thumbs.get(id) || '';
+  },
   onExit: () => renderHistory(),
   onDetail: (id, mini) => openDetail(id, mini),
   onRestore: () => hideDetail(),
@@ -1008,3 +1112,4 @@ presetsTab = initPresetsTab({ onChanged: loadActivePreset });
 initFocusUi();
 initSettings();
 initUi();
+loadPoseLib().catch((e) => console.warn(e));   // カメラの開始を待たせないよう、先に読み始める
