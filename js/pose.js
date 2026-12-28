@@ -1,7 +1,16 @@
 // MediaPipe Pose Landmarker のラッパー。
 import { whyNotPlausible } from './presence.js';
-import { FilesetResolver, PoseLandmarker } from 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.1.1/vision_bundle.mjs';
 
+// 外部のライブラリは、必要になってから読み込む。ここが読めなくても(圏外・CDN の不調など)、履歴や設定は使えるようにする
+const LIB = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.1.1/vision_bundle.mjs';
+let lib = null;
+export function loadPoseLib() {
+  if (!lib) lib = import(LIB).catch((e) => {
+    lib = null;
+    throw new Error('姿勢推定のライブラリを読み込めませんでした。通信を確認して、ページを開き直してください', { cause: e });
+  });
+  return lib;
+}
 const WASM = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.1.1/wasm';
 const MODEL = 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task';
 
@@ -58,6 +67,7 @@ const pickNearest = (candidates, t) => candidates.reduce((best, c) => {
 const pickLargest = (candidates) => candidates.reduce((best, c) => (!best || heightOf(c.j) > heightOf(best.j) ? c : best), null);
 
 export async function createPoseDetector() {
+  const { FilesetResolver, PoseLandmarker } = await loadPoseLib();
   const fileset = await FilesetResolver.forVisionTasks(WASM);
   const options = (delegate) => ({
     baseOptions: { modelAssetPath: MODEL, delegate },
